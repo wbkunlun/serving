@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrs "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/kubernetes"
@@ -41,6 +42,7 @@ import (
 	"knative.dev/pkg/logging"
 	pkgreconciler "knative.dev/pkg/reconciler"
 	"knative.dev/pkg/system"
+	"knative.dev/serving/pkg/apis/serving"
 	"knative.dev/serving/pkg/networking"
 	"knative.dev/serving/pkg/reconciler/serverlessservice/resources"
 	"knative.dev/serving/pkg/reconciler/serverlessservice/resources/names"
@@ -54,6 +56,7 @@ type reconciler struct {
 	// listers index properties about resources
 	serviceLister   corev1listers.ServiceLister
 	endpointsLister corev1listers.EndpointsLister
+	podLister       corev1listers.PodLister
 
 	// Used to get PodScalables from object references.
 	listerFactory func(schema.GroupVersionResource) (cache.GenericLister, error)
@@ -76,7 +79,7 @@ func (r *reconciler) ReconcileKind(ctx context.Context, sks *netv1alpha1.Serverl
 	}
 
 	for i, fn := range []func(context.Context, *netv1alpha1.ServerlessService) error{
-		r.reconcilePrivateService, // First make sure our data source is setup.
+		r.reconcilePrivateData, // First make sure our data source is setup.
 		r.reconcilePublicService,
 		r.reconcilePublicEndpoints,
 	} {
@@ -300,6 +303,95 @@ func (r *reconciler) reconcilePublicEndpoints(ctx context.Context, sks *netv1alp
 
 	dlogger.Debug("Done reconciling public K8s endpoints")
 	return nil
+}
+
+// reconcilePrivateData sets up the private data source consumed by the activator
+// and the autoscaler, and publishes its name into Status.PrivateServiceName.
+//
+// Legacy mode (default): a selector-backed K8s Service named "<rev>-private" plus
+// the Endpoints the endpoints controller generates for it.
+//
+// Contracted mode (opt-in via ServiceContractionAnnotationKey): the Service is
+// skipped and this reconciler writes the Endpoints itself from the revision's
+// pods. All downstream consumers read the Endpoints object, never the Service,
+// so the Service is pure overhead. Existing objects are left on the legacy path
+// because the annotation is only added at creation time by the Serving owner.
+func (r *reconciler) reconcilePrivateData(ctx context.Context, sks *netv1alpha1.ServerlessService) error {
+	if contracted(sks) {
+		return r.reconcilePrivateEndpointsOnly(ctx, sks)
+	}
+	return r.reconcilePrivateService(ctx, sks)
+}
+
+// contracted reports whether this SKS opted into Service contraction.
+func contracted(sks *netv1alpha1.ServerlessService) bool {
+	return sks.Annotations[networking.ServiceContractionAnnotationKey] == networking.ServiceContractionEnabled
+}
+
+func (r *reconciler) reconcilePrivateEndpointsOnly(ctx context.Context, sks *netv1alpha1.ServerlessService) error {
+	logger := logging.FromContext(ctx)
+
+	pods, err := r.podLister.Pods(sks.Namespace).List(labels.SelectorFromSet(labels.Set{
+		serving.RevisionUID: string(revisionUIDOf(sks)),
+	}))
+	if err != nil {
+		return fmt.Errorf("failed to list pods for contracted SKS %s: %w", sks.Name, err)
+	}
+
+	addressByPodIP := make(map[string]string, len(pods))
+	for _, pod := range pods {
+		if pod.DeletionTimestamp != nil || pod.Status.PodIP == "" {
+			continue
+		}
+		if pod.Status.Phase != corev1.PodRunning {
+			continue
+		}
+		ready := false
+		for _, cond := range pod.Status.Conditions {
+			if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
+				ready = true
+				break
+			}
+		}
+		if !ready {
+			continue
+		}
+		addressByPodIP[pod.Name] = pod.Status.PodIP
+	}
+
+	sn := names.PrivateService(sks.Name)
+	want := resources.MakePrivateEndpoints(sks, addressByPodIP)
+
+	existing, err := r.endpointsLister.Endpoints(sks.Namespace).Get(sn)
+	if apierrs.IsNotFound(err) {
+		if _, err := r.kubeclient.CoreV1().Endpoints(sks.Namespace).Create(ctx, want, metav1.CreateOptions{}); err != nil {
+			return fmt.Errorf("failed to create private K8s Endpoints: %w", err)
+		}
+		logger.Info("Created contracted private K8s Endpoints: ", sn)
+	} else if err != nil {
+		return fmt.Errorf("failed to get private K8s Endpoints: %w", err)
+	} else if !metav1.IsControlledBy(existing, sks) {
+		sks.Status.MarkEndpointsNotOwned("Endpoints", sn)
+		return fmt.Errorf("SKS: %s does not own Endpoints: %s", sks.Name, sn)
+	} else if !equality.Semantic.DeepEqual(want.Subsets, existing.Subsets) ||
+		!equality.Semantic.DeepEqual(want.Labels, existing.Labels) {
+		updated := existing.DeepCopy()
+		updated.Subsets = want.Subsets
+		updated.Labels = want.Labels
+		if _, err := r.kubeclient.CoreV1().Endpoints(sks.Namespace).Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
+			return fmt.Errorf("failed to update private K8s Endpoints: %w", err)
+		}
+	}
+
+	sks.Status.PrivateServiceName = sn
+	return nil
+}
+
+// revisionUIDOf returns the revision UID label the SKS was built from. The
+// revision name is the ObjectRef name; the UID is carried on the SKS labels
+// copied from the PA, which copies revision labels.
+func revisionUIDOf(sks *netv1alpha1.ServerlessService) string {
+	return sks.Labels[serving.RevisionUID]
 }
 
 func (r *reconciler) reconcilePrivateService(ctx context.Context, sks *netv1alpha1.ServerlessService) error {

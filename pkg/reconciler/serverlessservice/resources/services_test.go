@@ -491,3 +491,80 @@ func TestMakePrivateService(t *testing.T) {
 		})
 	}
 }
+
+func TestMakePrivateEndpoints(t *testing.T) {
+	tests := []struct {
+		name    string
+		podIPs  map[string]string
+		wantIPs []string
+	}{{
+		name:    "no pods",
+		podIPs:  map[string]string{},
+		wantIPs: nil,
+	}, {
+		name:    "one pod",
+		podIPs:  map[string]string{"pod-a": "10.0.0.1"},
+		wantIPs: []string{"10.0.0.1"},
+	}, {
+		name: "sorted and skips pod without IP",
+		podIPs: map[string]string{
+			"pod-c": "10.0.0.3",
+			"pod-a": "10.0.0.1",
+			"pod-b": "",
+		},
+		wantIPs: []string{"10.0.0.1", "10.0.0.3"},
+	}}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := MakePrivateEndpoints(sks(nil), tc.podIPs)
+
+			if got.Name != "collie-private" {
+				t.Errorf("Name = %q, want %q", got.Name, "collie-private")
+			}
+			// Consumers map an Endpoints update back to a revision through this label.
+			if got.Labels[serving.RevisionLabelKey] != "collie" {
+				t.Errorf("revision label = %q, want %q",
+					got.Labels[serving.RevisionLabelKey], "collie")
+			}
+			if got.Labels[networking.SKSLabelKey] != "collie" {
+				t.Errorf("SKS label = %q, want %q", got.Labels[networking.SKSLabelKey], "collie")
+			}
+			if got.Labels[networking.ServiceTypeKey] != string(networking.ServiceTypePrivate) {
+				t.Errorf("serviceType label = %q, want Private", got.Labels[networking.ServiceTypeKey])
+			}
+			if !metav1.IsControlledBy(got, sks(nil)) {
+				t.Error("expected Endpoints to be controlled by the SKS")
+			}
+			if len(got.Subsets) != 1 {
+				t.Fatalf("got %d subsets, want 1", len(got.Subsets))
+			}
+			var ips []string
+			for _, a := range got.Subsets[0].Addresses {
+				ips = append(ips, a.IP)
+			}
+			if diff := cmp.Diff(tc.wantIPs, ips); diff != "" {
+				t.Errorf("addresses (-want, +got): %s", diff)
+			}
+			// Ports must mirror MakePrivateService so consumers resolve the
+			// same names they always did.
+			gotPorts := map[string]int32{}
+			for _, p := range got.Subsets[0].Ports {
+				gotPorts[p.Name] = p.Port
+			}
+			for _, want := range []struct {
+				name string
+				port int32
+			}{
+				{pkgnet.ServicePortName(pkgnet.ProtocolHTTP1), int32(8012)},
+				{pkgnet.ServicePortNameHTTPS, int32(8112)},
+				{servingv1.AutoscalingQueueMetricsPortName, int32(9090)},
+				{servingv1.UserQueueMetricsPortName, int32(9091)},
+			} {
+				if gotPorts[want.name] != want.port {
+					t.Errorf("port %q = %d, want %d", want.name, gotPorts[want.name], want.port)
+				}
+			}
+		})
+	}
+}

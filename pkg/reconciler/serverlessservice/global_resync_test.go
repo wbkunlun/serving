@@ -28,6 +28,9 @@ import (
 	fakenetworkingclient "knative.dev/networking/pkg/client/injection/client/fake"
 	fakekubeclient "knative.dev/pkg/client/injection/kube/client/fake"
 	fakeendpointsinformer "knative.dev/pkg/client/injection/kube/informers/core/v1/endpoints/fake"
+	fakepodinformer "knative.dev/pkg/client/injection/kube/informers/core/v1/pod/filtered/fake"
+	factoryfiltered "knative.dev/pkg/client/injection/kube/informers/factory/filtered"
+	_ "knative.dev/pkg/client/injection/kube/informers/factory/filtered/fake"
 	"knative.dev/pkg/configmap"
 	fakedynamicclient "knative.dev/pkg/injection/clients/dynamicclient/fake"
 	"knative.dev/serving/pkg/client/injection/ducks/autoscaling/v1alpha1/podscalable"
@@ -38,6 +41,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 
 	. "knative.dev/pkg/reconciler/testing"
+	"knative.dev/serving/pkg/apis/serving"
 	"knative.dev/serving/pkg/reconciler/serverlessservice/resources"
 	. "knative.dev/serving/pkg/reconciler/testing/v1"
 	. "knative.dev/serving/pkg/testing"
@@ -50,12 +54,19 @@ func TestGlobalResyncOnActivatorChange(t *testing.T) {
 		sks1 = "test-sks-1"
 		sks2 = "test-sks-2"
 	)
-	ctx, cancel, informers := SetupFakeContextWithCancel(t)
+	// The controller now also watches pods (for the contracted-SKS path), so the
+	// filtered pod informer has to exist. The selector must be in the context
+	// *before* the fake informers are set up, otherwise the filtered factory
+	// panics on the missing label key.
+	ctx, cancel, informers := SetupFakeContextWithCancel(t, func(ctx context.Context) context.Context {
+		return factoryfiltered.WithSelectors(ctx, serving.RevisionUID)
+	})
 	// Replace the fake dynamic client with one containing our objects.
 	ctx, _ = fakedynamicclient.With(ctx, runtime.NewScheme(),
 		ToUnstructured(t, NewScheme(), []runtime.Object{deploy(ns1, sks1), deploy(ns2, sks2)})...,
 	)
 	ctx = podscalable.WithDuck(ctx)
+	_ = fakepodinformer.Get(ctx, serving.RevisionUID)
 	ctrl := NewController(ctx, configmap.NewStaticWatcher())
 
 	grp := errgroup.Group{}

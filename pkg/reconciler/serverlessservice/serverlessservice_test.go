@@ -28,8 +28,12 @@ import (
 	_ "knative.dev/networking/pkg/client/injection/informers/networking/v1alpha1/serverlessservice/fake"
 	kubeclient "knative.dev/pkg/client/injection/kube/client"
 	_ "knative.dev/pkg/client/injection/kube/informers/core/v1/endpoints/fake"
+	_ "knative.dev/pkg/client/injection/kube/informers/core/v1/pod/filtered/fake"
 	_ "knative.dev/pkg/client/injection/kube/informers/core/v1/service/fake"
+	factoryfiltered "knative.dev/pkg/client/injection/kube/informers/factory/filtered"
+	_ "knative.dev/pkg/client/injection/kube/informers/factory/filtered/fake"
 	"knative.dev/pkg/logging"
+	"knative.dev/serving/pkg/apis/serving"
 	"knative.dev/serving/pkg/client/injection/ducks/autoscaling/v1alpha1/podscalable"
 	_ "knative.dev/serving/pkg/client/injection/ducks/autoscaling/v1alpha1/podscalable/fake"
 
@@ -61,7 +65,11 @@ import (
 )
 
 func TestNewController(t *testing.T) {
-	ctx, _ := SetupFakeContext(t)
+	// The controller watches pods for the contracted-SKS path, which pulls in the
+	// filtered informer factory and therefore needs a label selector in context.
+	ctx, _ := SetupFakeContext(t, func(ctx context.Context) context.Context {
+		return factoryfiltered.WithSelectors(ctx, serving.RevisionUID)
+	})
 	c := NewController(ctx, configmap.NewStaticWatcher())
 	if c == nil {
 		t.Fatal("Expected NewController to return a non-nil value")
@@ -976,4 +984,32 @@ func TestSubsetEndpoints(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestServiceContractionOptIn(t *testing.T) {
+	tests := []struct {
+		name string
+		ann  map[string]string
+		want bool
+	}{{
+		name: "unset stays legacy so existing objects are untouched",
+		want: false,
+	}, {
+		name: "enabled opts in",
+		ann:  map[string]string{networking.ServiceContractionAnnotationKey: networking.ServiceContractionEnabled},
+		want: true,
+	}, {
+		name: "any other value stays legacy",
+		ann:  map[string]string{networking.ServiceContractionAnnotationKey: "false"},
+		want: false,
+	}}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := SKS("melo", "n", func(s *nv1a1.ServerlessService) { s.Annotations = tc.ann })
+			if got := contracted(s); got != tc.want {
+				t.Errorf("contracted() = %v, want %v", got, tc.want)
+			}
+		})
+	}
 }

@@ -149,6 +149,23 @@ const (
 
 	// ProgressDeadlineAnnotationKey is the label key for the per revision progress deadline to set for the deployment
 	ProgressDeadlineAnnotationKey = GroupName + "/progress-deadline"
+
+	// RoutePlaceholderAnnotationKey disables the per-Route placeholder K8s Service
+	// (the ClusterIP=None service named after the Route) when set to "disabled".
+	//
+	// The placeholder only exists to give Route.Status.Address a stable DNS name.
+	// When the data plane is served by Gateway API HTTPRoutes and the knative
+	// ingress is in status-only mode, nothing consumes that address, so the
+	// Service and its manual Endpoints are pure overhead.
+	//
+	// This is opt-in per object and is expected to be set by the Serving owner
+	// (e.g. wefunction) at ksvc creation time only, so that existing Routes are
+	// left untouched. See RoutePlaceholderDisabled.
+	RoutePlaceholderAnnotationKey = GroupName + "/route-placeholder"
+
+	// RoutePlaceholderDisabled is the RoutePlaceholderAnnotationKey value that
+	// suppresses placeholder Service creation.
+	RoutePlaceholderDisabled = "disabled"
 )
 
 var (

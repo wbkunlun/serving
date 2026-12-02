@@ -22,6 +22,7 @@ import (
 	"knative.dev/pkg/kmeta"
 	"knative.dev/serving/pkg/apis/autoscaling"
 	autoscalingv1alpha1 "knative.dev/serving/pkg/apis/autoscaling/v1alpha1"
+	"knative.dev/serving/pkg/networking"
 	"knative.dev/serving/pkg/reconciler/autoscaling/resources/names"
 )
 
@@ -33,7 +34,8 @@ func MakeSKS(pa *autoscalingv1alpha1.PodAutoscaler, mode nv1a1.ServerlessService
 			Namespace: pa.Namespace,
 			Labels:    kmeta.CopyMap(pa.GetLabels()),
 			Annotations: kmeta.FilterMap(pa.GetAnnotations(), func(s string) bool {
-				return s == autoscaling.MetricAnnotationKey
+				return s == autoscaling.MetricAnnotationKey ||
+					s == networking.ServiceContractionAnnotationKey
 			}),
 			OwnerReferences: []metav1.OwnerReference{*kmeta.NewControllerRef(pa)},
 		},

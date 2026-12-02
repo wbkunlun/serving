@@ -155,6 +155,19 @@ func (c *Reconciler) reconcilePlaceholderServices(ctx context.Context, route *v1
 	services := make([]resources.ServicePair, 0, len(targets))
 	names := make(sets.Set[string], len(targets))
 
+	// Opt-in: a Route carrying the placeholder opt-out annotation must not have
+	// placeholder services (or their manual Endpoints). We deliberately still run
+	// the orphan sweep below: historical placeholders from before the annotation
+	// was added are cleaned up by deleteOrphanedServices, which selects by the
+	// Route label rather than by the desired set.
+	if route.Annotations[serving.RoutePlaceholderAnnotationKey] == serving.RoutePlaceholderDisabled {
+		logger.Info("Placeholder services disabled for this Route; sweeping any existing ones")
+		if err := c.deleteOrphanedServices(ctx, route, nil); err != nil {
+			return nil, err
+		}
+		return services, nil
+	}
+
 	// Note: this is done in order for the tests to be
 	// deterministic since they assert creations in order
 	for name := range targets {

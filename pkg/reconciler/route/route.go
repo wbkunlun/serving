@@ -138,6 +138,13 @@ func (c *Reconciler) ReconcileKind(ctx context.Context, r *v1.Route) pkgreconcil
 		},
 	}
 
+	// When placeholder services are opted out there is no Service backing
+	// K8sServiceFullname, so publishing it would hand out an address that does
+	// not resolve. Point Status.Address at the ingress load balancer instead,
+	// which is where the (Gateway API / status-only) data plane actually lives.
+	// This is resolved after the ingress is reconciled, further down.
+	placeholderDisabled := r.Annotations[serving.RoutePlaceholderAnnotationKey] == serving.RoutePlaceholderDisabled
+
 	logger.Info("Creating placeholder k8s services")
 	services, err := c.reconcilePlaceholderServices(ctx, r, traffic.Targets)
 	if err != nil {
@@ -177,6 +184,12 @@ func (c *Reconciler) ReconcileKind(ctx context.Context, r *v1.Route) pkgreconcil
 	logger.Info("Updating placeholder k8s services with ingress information")
 	if err := c.updatePlaceholderServices(ctx, r, services, ingress); err != nil {
 		return err
+	}
+
+	if placeholderDisabled {
+		// See the note where placeholderDisabled is set: keep Status.Address
+		// resolvable by pointing it at the ingress load balancer.
+		r.Status.Address = addressFromIngress(ctx, r, ingress)
 	}
 
 	// We do it here, rather than in the similar check above,
@@ -620,4 +633,47 @@ func wildcardCertMatches(ctx context.Context, domains []string, cert *netv1alpha
 	}
 
 	return true
+}
+
+// addressFromIngress derives Route.Status.Address from the ingress load balancer
+// instead of from the (optionally suppressed) placeholder Service.
+//
+// The placeholder address was always cluster-internal unless the Route was
+// cluster-local, so this keeps the same scheme rule and only swaps the host for
+// the ingress backend. Preference order mirrors resources.MakeK8sService: private
+// LB first (it is the one usable from inside the cluster), then public LB; within
+// an entry, IP is preferred over DomainInternal over Domain. Returns nil when the
+// ingress has no load balancer yet, leaving Status.Address unset until one shows up.
+func addressFromIngress(ctx context.Context, r *v1.Route, ingress *netv1alpha1.Ingress) *duckv1.Addressable {
+	if ingress == nil {
+		return nil
+	}
+	lb := ingress.Status.PublicLoadBalancer
+	if p := ingress.Status.PrivateLoadBalancer; p != nil && len(p.Ingress) > 0 {
+		lb = p
+	}
+	if lb == nil || len(lb.Ingress) == 0 {
+		return nil
+	}
+	balancer := lb.Ingress[0]
+
+	host := balancer.IP
+	if host == "" {
+		host = balancer.DomainInternal
+	}
+	if host == "" {
+		host = balancer.Domain
+	}
+	if host == "" {
+		return nil
+	}
+
+	scheme := "http"
+	if config.FromContext(ctx).Network.DefaultExternalScheme != "" {
+		scheme = config.FromContext(ctx).Network.DefaultExternalScheme
+	}
+
+	return &duckv1.Addressable{
+		URL: &apis.URL{Scheme: scheme, Host: host},
+	}
 }

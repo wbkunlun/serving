@@ -17,9 +17,12 @@ limitations under the License.
 package resources
 
 import (
+	"sort"
+
 	pkgnet "knative.dev/networking/pkg/apis/networking"
 	"knative.dev/networking/pkg/apis/networking/v1alpha1"
 	"knative.dev/pkg/kmeta"
+	"knative.dev/serving/pkg/apis/serving"
 	servingv1 "knative.dev/serving/pkg/apis/serving/v1"
 	"knative.dev/serving/pkg/networking"
 	"knative.dev/serving/pkg/reconciler/serverlessservice/resources/names"
@@ -180,4 +183,78 @@ func MakePrivateService(sks *v1alpha1.ServerlessService, selector map[string]str
 			Selector: selector,
 		},
 	}
+}
+
+// MakePrivateEndpoints constructs the Endpoints object that carries the revision
+// pod addresses for an SKS, without a matching K8s Service.
+//
+// Upstream knative pairs this Endpoints with a selector-backed private Service
+// whose only job is to let the endpoints controller populate the subsets. When
+// ServiceContraction is enabled we skip the Service entirely and populate the
+// subsets here instead: the consumers (activator's revision backend watcher and
+// the KPA metrics scraper) only ever read this Endpoints object, never the
+// Service.
+//
+// addressByPodIP maps pod name to pod IP. Pods without an IP (not scheduled yet)
+// are skipped. Ports mirror MakePrivateService so consumers resolve the same
+// names/ports they always did.
+func MakePrivateEndpoints(sks *v1alpha1.ServerlessService, addressByPodIP map[string]string) *corev1.Endpoints {
+	subsets := []corev1.EndpointSubset{{
+		Ports: privateEndpointPorts(sks),
+	}}
+
+	// Sort for a stable output so we do not churn the object on every reconcile.
+	podNames := make([]string, 0, len(addressByPodIP))
+	for name := range addressByPodIP {
+		podNames = append(podNames, name)
+	}
+	sort.Strings(podNames)
+
+	for _, name := range podNames {
+		ip := addressByPodIP[name]
+		if ip == "" {
+			continue
+		}
+		subsets[0].Addresses = append(subsets[0].Addresses, corev1.EndpointAddress{IP: ip})
+	}
+
+	return &corev1.Endpoints{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      names.PrivateService(sks.Name),
+			Namespace: sks.Namespace,
+			Labels: kmeta.UnionMaps(sks.GetLabels(), map[string]string{
+				networking.SKSLabelKey:    sks.Name,
+				networking.ServiceTypeKey: string(networking.ServiceTypePrivate),
+				// The activator's revision-backend watcher maps an Endpoints update
+				// back to a revision through this label; the endpoints controller used
+				// to copy it from the Service selector, so we have to set it here.
+				// The SKS carries it because labels are copied PA->SKS and PA->Revision.
+				serving.RevisionLabelKey: sks.Labels[serving.RevisionLabelKey],
+			}),
+			Annotations:     kmeta.CopyMap(sks.GetAnnotations()),
+			OwnerReferences: []metav1.OwnerReference{*kmeta.NewControllerRef(sks)},
+		},
+		Subsets: subsets,
+	}
+}
+
+// privateEndpointPorts mirrors the port set of MakePrivateService.
+func privateEndpointPorts(sks *v1alpha1.ServerlessService) []corev1.EndpointPort {
+	return []corev1.EndpointPort{{
+		Name:     pkgnet.ServicePortName(sks.Spec.ProtocolType),
+		Protocol: corev1.ProtocolTCP,
+		Port:     networking.BackendHTTPPort,
+	}, {
+		Name:     pkgnet.ServicePortNameHTTPS,
+		Protocol: corev1.ProtocolTCP,
+		Port:     networking.BackendHTTPSPort,
+	}, {
+		Name:     servingv1.AutoscalingQueueMetricsPortName,
+		Protocol: corev1.ProtocolTCP,
+		Port:     networking.AutoscalingQueueMetricsPort,
+	}, {
+		Name:     servingv1.UserQueueMetricsPortName,
+		Protocol: corev1.ProtocolTCP,
+		Port:     networking.UserQueueMetricsPort,
+	}}
 }

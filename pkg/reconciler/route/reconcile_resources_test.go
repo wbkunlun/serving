@@ -625,3 +625,61 @@ func updateContext(ctx context.Context, rolloutDurationSecs int) context.Context
 func getContext() context.Context {
 	return updateContext(context.Background(), 0)
 }
+
+func TestReconcilePlaceholderServicesOptOut(t *testing.T) {
+	tests := []struct {
+		name         string
+		ann          map[string]string
+		wantServices int
+	}{{
+		name:         "default keeps creating placeholders",
+		wantServices: 2, // default target + a-good-tag
+	}, {
+		name:         "annotation disables placeholders",
+		ann:          map[string]string{serving.RoutePlaceholderAnnotationKey: serving.RoutePlaceholderDisabled},
+		wantServices: 0,
+	}, {
+		name:         "any other annotation value keeps placeholders",
+		ann:          map[string]string{serving.RoutePlaceholderAnnotationKey: "enabled"},
+		wantServices: 2,
+	}}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var reconciler *Reconciler
+			ctx, _, _, _, cancel := newTestSetup(t, func(r *Reconciler) {
+				reconciler = r
+			})
+			defer cancel()
+
+			r := Route("test-ns", "test-route", func(r *v1.Route) {
+				r.Annotations = tc.ann
+			})
+			tcIn, _ := testIngressParams(t, r)
+
+			pairs, err := reconciler.reconcilePlaceholderServices(updateContext(ctx, 0), r, tcIn.Targets)
+			if err != nil {
+				t.Fatal("Unexpected error:", err)
+			}
+			if got := len(pairs); got != tc.wantServices {
+				t.Errorf("got %d placeholder services, want %d", got, tc.wantServices)
+			}
+
+			// Whatever the mode, no placeholder Service may actually exist in the
+			// API when we opted out.
+			list, err := reconciler.kubeclient.CoreV1().Services("test-ns").List(updateContext(ctx, 0), metav1.ListOptions{})
+			if err != nil {
+				t.Fatal("Unexpected error:", err)
+			}
+			got := 0
+			for _, svc := range list.Items {
+				if svc.Labels[serving.RouteLabelKey] == r.Name {
+					got++
+				}
+			}
+			if got != tc.wantServices {
+				t.Errorf("got %d placeholder services in API, want %d", got, tc.wantServices)
+			}
+		})
+	}
+}

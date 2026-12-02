@@ -55,6 +55,22 @@ const (
 	// ServingCertName is the secret name for internal TLS.
 	// Also the secret name has the label with "${ServingCertName}: data-plane-user"
 	ServingCertName = "serving-certs"
+
+	// ServiceContractionAnnotationKey opts an SKS into dropping its private K8s
+	// Service. When set to "enabled" on the ServerlessService, the SKS controller
+	// writes the private Endpoints object itself (from the revision's pods) and
+	// never creates the selector-backed Service. Consumers (activator's revision
+	// backend watcher, the KPA metrics scraper, scale-to-zero readiness) read the
+	// Endpoints object, so the Service is redundant.
+	//
+	// This is opt-in per object and is expected to be set by the Serving owner
+	// (e.g. wefunction) at ksvc creation time only, so existing revisions keep the
+	// legacy two-Service shape. See ServiceContractionEnabled.
+	ServiceContractionAnnotationKey = networking.GroupName + "/service-contraction"
+
+	// ServiceContractionEnabled is the ServiceContractionAnnotationKey value that
+	// drops the private Service.
+	ServiceContractionEnabled = "enabled"
 )
 
 // ServiceType is the enumeration type for the Kubernetes services
