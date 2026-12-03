@@ -1,0 +1,117 @@
+name: e2e-service-contraction
+
+# Exercises the object-level Service contraction switches (Route placeholder +
+# SKS private Service) in a real cluster.
+#
+# Triggered on pushes to feature branches and manually only: these tests take
+# ~20 minutes and are not meant to gate pull requests.
+on:
+  push:
+    branches:
+      - 'feature/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # e2e-common.sh derives CLUSTER_DOMAIN from the kind cluster suffix only when
+  # it is not preset here; keep both in lockstep or DNS lookups inside the
+  # cluster will not resolve the test routes.
+  CLUSTER_DOMAIN: c${{ github.run_id }}.local
+  REGISTRY_NAME: registry.local
+  REGISTRY_PORT: 5000
+  # generate-yamls.sh (called by knative_setup) publishes images through ko.
+  KO_DOCKER_REPO: registry.local:5000/knative
+  KO_FLAGS: --platform=linux/amd64
+  GOTESTSUM_VERSION: 1.12.0
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  service-contraction:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: setup-go
+      uses: knative/actions/setup-go@main
+
+    - uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+        key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
+        restore-keys: |
+          ${{ runner.os }}-go-
+
+    - name: Install ko
+      uses: ko-build/setup-ko@v0.9
+
+    - name: Setup Registry
+      run: |
+        docker run -d --restart=always \
+          -p ${REGISTRY_PORT}:${REGISTRY_PORT} \
+          --name ${REGISTRY_NAME} registry:2
+        sudo echo "127.0.0.1 ${REGISTRY_NAME}" | sudo tee -a /etc/hosts
+
+    - name: setup kind
+      uses: chainguard-dev/actions/setup-kind@main
+      with:
+        k8s-version: v1.34.x
+        kind-worker-count: 3
+        cluster-suffix: c${{ github.run_id }}.local
+        registry-volume: ${{ env.HOME }}/registry
+
+    - name: Install gotestsum
+      run: |
+        curl -L "https://github.com/gotestyourself/gotestsum/releases/download/v${GOTESTSUM_VERSION}/gotestsum_${GOTESTSUM_VERSION}_linux_amd64.tar.gz" | tar xz - gotestsum
+        sudo mv gotestsum /usr/local/bin/gotestsum
+
+    # Reuse upstream's staging logic for contour + Gateway API so the install
+    # path does not drift from the rest of the project.
+    - name: Install Serving with contour + Gateway API
+      run: |
+        set -x
+        rm -f ./test/config/chaosduck/chaosduck.yaml
+        source ./test/e2e-common.sh
+
+        export INGRESS_CLASS="gateway-api.ingress.networking.knative.dev"
+        export GATEWAY_API_IMPLEMENTATION=contour
+        export KIND=1
+
+        # Builds serving from the current checkout and installs all the
+        # ingress/cert-manager pieces the upstream matrix uses.
+        knative_setup
+
+        echo "SYSTEM_NAMESPACE=${SYSTEM_NAMESPACE}" >> "$GITHUB_ENV"
+        echo "GATEWAY_OVERRIDE=${GATEWAY_OVERRIDE}" >> "$GITHUB_ENV"
+        echo "GATEWAY_NAMESPACE_OVERRIDE=${GATEWAY_NAMESPACE_OVERRIDE}" >> "$GITHUB_ENV"
+        echo "CA_CERT=${CA_CERT}" >> "$GITHUB_ENV"
+        echo "SERVER_NAME=${SERVER_NAME}" >> "$GITHUB_ENV"
+
+    - name: Test service contraction
+      run: |
+        gotestsum --format testname -- \
+          -race -count=1 -parallel=1 -tags=e2e \
+          -timeout=30m \
+          ./test/e2e/svccontraction/ \
+          -skip-cleanup-on-fail \
+          -disable-logstream \
+          -enable-alpha -enable-beta \
+          --ingress-class=gateway-api.ingress.networking.knative.dev
+
+    - name: Dump cluster state on failure
+      if: failure()
+      uses: chainguard-dev/actions/kind-diag@main
+      with:
+        cluster-resources: nodes,namespaces,crds
+        namespace-resources: configmaps,pods,svc,endpoints,endpointslices,ksvc,route,configuration,revision,sks,king
+        artifact-name: logs-service-contraction
