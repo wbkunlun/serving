@@ -22,6 +22,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
@@ -566,5 +567,64 @@ func TestMakePrivateEndpoints(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestMakePrivateEndpointSlice(t *testing.T) {
+	got := MakePrivateEndpointSlice(sks(nil), map[string]string{
+		"pod-a": "10.0.0.1",
+		"pod-b": "",
+		"pod-c": "10.0.0.3",
+	})
+
+	if got.Name != "collie-private" {
+		t.Errorf("Name = %q, want %q", got.Name, "collie-private")
+	}
+	// kube-proxy associates a slice with its service through this label; without
+	// it the slice is orphaned and never programmed.
+	if got.Labels[discoveryv1.LabelServiceName] != "collie-private" {
+		t.Errorf("service-name label = %q, want %q",
+			got.Labels[discoveryv1.LabelServiceName], "collie-private")
+	}
+	if got.Labels[serving.RevisionLabelKey] != "collie" {
+		t.Errorf("revision label = %q, want %q", got.Labels[serving.RevisionLabelKey], "collie")
+	}
+	if got.Labels[networking.ServiceTypeKey] != string(networking.ServiceTypePrivate) {
+		t.Errorf("serviceType label = %q, want Private", got.Labels[networking.ServiceTypeKey])
+	}
+	if !metav1.IsControlledBy(got, sks(nil)) {
+		t.Error("expected EndpointSlice to be controlled by the SKS")
+	}
+
+	var ips []string
+	for _, ep := range got.Endpoints {
+		if len(ep.Addresses) != 1 {
+			t.Fatalf("endpoint has %d addresses, want 1", len(ep.Addresses))
+		}
+		if ep.Conditions.Ready == nil || !*ep.Conditions.Ready {
+			t.Error("expected endpoint to be marked ready")
+		}
+		if ep.TargetRef == nil || ep.TargetRef.Kind != "Pod" {
+			t.Errorf("expected Pod targetRef, got %+v", ep.TargetRef)
+		}
+		ips = append(ips, ep.Addresses[0])
+	}
+	if diff := cmp.Diff([]string{"10.0.0.1", "10.0.0.3"}, ips); diff != "" {
+		t.Errorf("addresses (-want, +got): %s", diff)
+	}
+
+	gotPorts := map[string]int32{}
+	for _, p := range got.Ports {
+		gotPorts[*p.Name] = *p.Port
+	}
+	for name, want := range map[string]int32{
+		pkgnet.ServicePortName(pkgnet.ProtocolHTTP1): 8012,
+		pkgnet.ServicePortNameHTTPS:                  8112,
+		servingv1.AutoscalingQueueMetricsPortName:    9090,
+		servingv1.UserQueueMetricsPortName:           9091,
+	} {
+		if gotPorts[name] != want {
+			t.Errorf("port %q = %d, want %d", name, gotPorts[name], want)
+		}
 	}
 }

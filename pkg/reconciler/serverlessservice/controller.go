@@ -29,6 +29,7 @@ import (
 	endpointsinformer "knative.dev/pkg/client/injection/kube/informers/core/v1/endpoints"
 	podinformer "knative.dev/pkg/client/injection/kube/informers/core/v1/pod/filtered"
 	serviceinformer "knative.dev/pkg/client/injection/kube/informers/core/v1/service"
+	endpointslicesinformer "knative.dev/pkg/client/injection/kube/informers/discovery/v1/endpointslice"
 	"knative.dev/pkg/configmap"
 	"knative.dev/pkg/controller"
 	"knative.dev/pkg/logging"
@@ -48,6 +49,7 @@ func NewController(
 	logger := logging.FromContext(ctx)
 	serviceInformer := serviceinformer.Get(ctx)
 	endpointsInformer := endpointsinformer.Get(ctx)
+	endpointSliceInformer := endpointslicesinformer.Get(ctx)
 	podInformer := podinformer.Get(ctx, serving.RevisionUID)
 	psInformerFactory := podscalable.Get(ctx)
 	sksInformer := sksinformer.Get(ctx)
@@ -55,9 +57,10 @@ func NewController(
 	c := &reconciler{
 		kubeclient: kubeclient.Get(ctx),
 
-		endpointsLister: endpointsInformer.Lister(),
-		serviceLister:   serviceInformer.Lister(),
-		podLister:       podInformer.Lister(),
+		endpointsLister:     endpointsInformer.Lister(),
+		endpointSliceLister: endpointSliceInformer.Lister(),
+		serviceLister:       serviceInformer.Lister(),
+		podLister:           podInformer.Lister(),
 
 		// We wrap the PodScalable Informer Factory here so Get() uses the outer context.
 		// As the returned Informer is shared across reconciles, passing the context from

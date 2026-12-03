@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/kubernetes"
 	corev1listers "k8s.io/client-go/listers/core/v1"
+	discoverylisters "k8s.io/client-go/listers/discovery/v1"
 	"k8s.io/client-go/tools/cache"
 	sksreconciler "knative.dev/networking/pkg/client/injection/reconciler/networking/v1alpha1/serverlessservice"
 
@@ -54,9 +55,10 @@ type reconciler struct {
 	kubeclient kubernetes.Interface
 
 	// listers index properties about resources
-	serviceLister   corev1listers.ServiceLister
-	endpointsLister corev1listers.EndpointsLister
-	podLister       corev1listers.PodLister
+	serviceLister       corev1listers.ServiceLister
+	endpointsLister     corev1listers.EndpointsLister
+	endpointSliceLister discoverylisters.EndpointSliceLister
+	podLister           corev1listers.PodLister
 
 	// Used to get PodScalables from object references.
 	listerFactory func(schema.GroupVersionResource) (cache.GenericLister, error)
@@ -383,7 +385,45 @@ func (r *reconciler) reconcilePrivateEndpointsOnly(ctx context.Context, sks *net
 		}
 	}
 
+	if err := r.reconcilePrivateEndpointSlice(ctx, sks, sn, addressByPodIP); err != nil {
+		return err
+	}
+
 	sks.Status.PrivateServiceName = sn
+	return nil
+}
+
+// reconcilePrivateEndpointSlice keeps the EndpointSlice in step with the
+// Endpoints object we synthesise. kube-proxy and knative's own helpers read
+// EndpointSlices, so a contracted SKS has to publish both shapes.
+func (r *reconciler) reconcilePrivateEndpointSlice(ctx context.Context, sks *netv1alpha1.ServerlessService, sn string, addressByPodIP map[string]string) error {
+	want := resources.MakePrivateEndpointSlice(sks, addressByPodIP)
+
+	existing, err := r.endpointSliceLister.EndpointSlices(sks.Namespace).Get(sn)
+	if apierrs.IsNotFound(err) {
+		if _, err := r.kubeclient.DiscoveryV1().EndpointSlices(sks.Namespace).Create(ctx, want, metav1.CreateOptions{}); err != nil {
+			return fmt.Errorf("failed to create private K8s EndpointSlice: %w", err)
+		}
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("failed to get private K8s EndpointSlice: %w", err)
+	} else if !metav1.IsControlledBy(existing, sks) {
+		sks.Status.MarkEndpointsNotOwned("EndpointSlice", sn)
+		return fmt.Errorf("SKS: %s does not own EndpointSlice: %s", sks.Name, sn)
+	}
+
+	if equality.Semantic.DeepEqual(want.Endpoints, existing.Endpoints) &&
+		equality.Semantic.DeepEqual(want.Ports, existing.Ports) &&
+		equality.Semantic.DeepEqual(want.Labels, existing.Labels) {
+		return nil
+	}
+	updated := existing.DeepCopy()
+	updated.Endpoints = want.Endpoints
+	updated.Ports = want.Ports
+	updated.Labels = want.Labels
+	if _, err := r.kubeclient.DiscoveryV1().EndpointSlices(sks.Namespace).Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("failed to update private K8s EndpointSlice: %w", err)
+	}
 	return nil
 }
 

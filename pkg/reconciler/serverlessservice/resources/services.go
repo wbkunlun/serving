@@ -28,8 +28,10 @@ import (
 	"knative.dev/serving/pkg/reconciler/serverlessservice/resources/names"
 
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 )
 
 // targetPort chooses the target (pod) port for the public and private service.
@@ -257,4 +259,80 @@ func privateEndpointPorts(sks *v1alpha1.ServerlessService) []corev1.EndpointPort
 		Protocol: corev1.ProtocolTCP,
 		Port:     networking.UserQueueMetricsPort,
 	}}
+}
+
+// MakePrivateEndpointSlice constructs the EndpointSlice that mirrors a
+// contracted SKS' private Endpoints.
+//
+// The endpoints controller normally derives EndpointSlices from the private
+// Service's selector. With the Service gone we have to publish both shapes:
+// kube-proxy and knative's own test helpers read EndpointSlices, while the
+// activator's revision watcher and the KPA readiness check read the legacy
+// Endpoints object.
+//
+// addressByPodIP maps pod name to pod IP; entries without an IP are skipped.
+// The slice name must be deterministic so repeated reconciles update the same
+// object instead of accumulating slices.
+func MakePrivateEndpointSlice(sks *v1alpha1.ServerlessService, addressByPodIP map[string]string) *discoveryv1.EndpointSlice {
+	ready := true
+
+	podNames := make([]string, 0, len(addressByPodIP))
+	for name := range addressByPodIP {
+		podNames = append(podNames, name)
+	}
+	sort.Strings(podNames)
+
+	var endpoints []discoveryv1.Endpoint
+	for _, name := range podNames {
+		ip := addressByPodIP[name]
+		if ip == "" {
+			continue
+		}
+		endpoints = append(endpoints, discoveryv1.Endpoint{
+			Addresses:  []string{ip},
+			Conditions: discoveryv1.EndpointConditions{Ready: &ready},
+			TargetRef: &corev1.ObjectReference{
+				Kind:      "Pod",
+				Name:      name,
+				Namespace: sks.Namespace,
+			},
+		})
+	}
+
+	return &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      names.PrivateService(sks.Name),
+			Namespace: sks.Namespace,
+			Labels: kmeta.UnionMaps(sks.GetLabels(), map[string]string{
+				networking.SKSLabelKey:    sks.Name,
+				networking.ServiceTypeKey: string(networking.ServiceTypePrivate),
+				serving.RevisionLabelKey:  sks.Labels[serving.RevisionLabelKey],
+				// Required by kube-proxy / consumers to associate the slice with
+				// the (service-less) name it belongs to.
+				discoveryv1.LabelServiceName: names.PrivateService(sks.Name),
+				discoveryv1.LabelManagedBy:   "wefunction-sks-controller",
+			}),
+			Annotations:     kmeta.CopyMap(sks.GetAnnotations()),
+			OwnerReferences: []metav1.OwnerReference{*kmeta.NewControllerRef(sks)},
+		},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Endpoints:   endpoints,
+		Ports: []discoveryv1.EndpointPort{{
+			Name:     ptr.To(pkgnet.ServicePortName(sks.Spec.ProtocolType)),
+			Protocol: ptr.To(corev1.ProtocolTCP),
+			Port:     ptr.To(int32(networking.BackendHTTPPort)),
+		}, {
+			Name:     ptr.To(pkgnet.ServicePortNameHTTPS),
+			Protocol: ptr.To(corev1.ProtocolTCP),
+			Port:     ptr.To(int32(networking.BackendHTTPSPort)),
+		}, {
+			Name:     ptr.To(servingv1.AutoscalingQueueMetricsPortName),
+			Protocol: ptr.To(corev1.ProtocolTCP),
+			Port:     ptr.To(int32(networking.AutoscalingQueueMetricsPort)),
+		}, {
+			Name:     ptr.To(servingv1.UserQueueMetricsPortName),
+			Protocol: ptr.To(corev1.ProtocolTCP),
+			Port:     ptr.To(int32(networking.UserQueueMetricsPort)),
+		}},
+	}
 }
