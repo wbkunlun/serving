@@ -537,6 +537,14 @@ func TestMakePrivateEndpoints(t *testing.T) {
 			if !metav1.IsControlledBy(got, sks(nil)) {
 				t.Error("expected Endpoints to be controlled by the SKS")
 			}
+			if len(tc.wantIPs) == 0 {
+				// The API server rejects a subset with neither addresses nor
+				// notReadyAddresses; the scaled-to-zero shape is "no subsets".
+				if len(got.Subsets) != 0 {
+					t.Fatalf("got %d subsets for an empty address set, want 0", len(got.Subsets))
+				}
+				return
+			}
 			if len(got.Subsets) != 1 {
 				t.Fatalf("got %d subsets, want 1", len(got.Subsets))
 			}

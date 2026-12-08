@@ -428,8 +428,17 @@ func (r *reconciler) reconcilePrivateEndpointSlice(ctx context.Context, sks *net
 	} else if err != nil {
 		return fmt.Errorf("failed to get private K8s EndpointSlice: %w", err)
 	} else if !metav1.IsControlledBy(existing, sks) {
-		sks.Status.MarkEndpointsNotOwned("EndpointSlice", sn)
-		return fmt.Errorf("SKS: %s does not own EndpointSlice: %s", sks.Name, sn)
+		// Legacy→contracted transition: the slice backing the removed private
+		// Service is kube-owned. Adopt it instead of failing forever.
+		adopted := existing.DeepCopy()
+		adopted.OwnerReferences = want.OwnerReferences
+		adopted.Endpoints = want.Endpoints
+		adopted.Ports = want.Ports
+		adopted.Labels = want.Labels
+		if _, err := r.kubeclient.DiscoveryV1().EndpointSlices(sks.Namespace).Update(ctx, adopted, metav1.UpdateOptions{}); err != nil {
+			return fmt.Errorf("failed to adopt legacy private K8s EndpointSlice: %w", err)
+		}
+		return nil
 	}
 
 	if equality.Semantic.DeepEqual(want.Endpoints, existing.Endpoints) &&

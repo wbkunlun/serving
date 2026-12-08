@@ -201,10 +201,6 @@ func MakePrivateService(sks *v1alpha1.ServerlessService, selector map[string]str
 // are skipped. Ports mirror MakePrivateService so consumers resolve the same
 // names/ports they always did.
 func MakePrivateEndpoints(sks *v1alpha1.ServerlessService, addressByPodIP map[string]string) *corev1.Endpoints {
-	subsets := []corev1.EndpointSubset{{
-		Ports: privateEndpointPorts(sks),
-	}}
-
 	// Sort for a stable output so we do not churn the object on every reconcile.
 	podNames := make([]string, 0, len(addressByPodIP))
 	for name := range addressByPodIP {
@@ -212,12 +208,25 @@ func MakePrivateEndpoints(sks *v1alpha1.ServerlessService, addressByPodIP map[st
 	}
 	sort.Strings(podNames)
 
+	var addresses []corev1.EndpointAddress
 	for _, name := range podNames {
 		ip := addressByPodIP[name]
 		if ip == "" {
 			continue
 		}
-		subsets[0].Addresses = append(subsets[0].Addresses, corev1.EndpointAddress{IP: ip})
+		addresses = append(addresses, corev1.EndpointAddress{IP: ip})
+	}
+
+	// The API server rejects a subset with neither addresses nor
+	// notReadyAddresses, so the scaled-to-zero state has to be expressed as
+	// "no subsets" — the same shape the endpoints controller produces when a
+	// Service has no ready backends.
+	var subsets []corev1.EndpointSubset
+	if len(addresses) > 0 {
+		subsets = []corev1.EndpointSubset{{
+			Addresses: addresses,
+			Ports:     privateEndpointPorts(sks),
+		}}
 	}
 
 	return &corev1.Endpoints{
