@@ -28,11 +28,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	netcfg "knative.dev/networking/pkg/config"
+	filteredinformerfactory "knative.dev/pkg/client/injection/kube/informers/factory/filtered"
 	"knative.dev/pkg/injection"
 	"knative.dev/pkg/injection/sharedmain"
 	"knative.dev/pkg/reconciler"
 	"knative.dev/pkg/signals"
 	"knative.dev/pkg/system"
+	"knative.dev/serving/pkg/apis/serving"
 	"knative.dev/serving/pkg/networking"
 	"knative.dev/serving/pkg/reconciler/certificate"
 	"knative.dev/serving/pkg/reconciler/configuration"
@@ -73,6 +75,12 @@ func main() {
 		"The amount of time to give each reconciliation of a resource to complete before its context is canceled.")
 
 	ctx := signals.NewContext()
+
+	// The SKS controller watches pods through a label-filtered informer
+	// (serving.RevisionUID). The shared filtered informer factory panics at
+	// injection setup unless its selectors are declared on the context up
+	// front — the same wiring cmd/autoscaler does.
+	ctx = filteredinformerfactory.WithSelectors(ctx, serving.RevisionUID)
 
 	// HACK: This parses flags, so the above should be set once this runs.
 	cfg := injection.ParseAndGetRESTConfigOrDie()
