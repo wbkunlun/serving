@@ -23,14 +23,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+
 	// Inject the fakes for informers this reconciler depends on.
+	knames "knative.dev/serving/pkg/reconciler/serverlessservice/resources/names"
 	networkingclient "knative.dev/networking/pkg/client/injection/client/fake"
 	_ "knative.dev/networking/pkg/client/injection/informers/networking/v1alpha1/serverlessservice/fake"
 	kubeclient "knative.dev/pkg/client/injection/kube/client"
+	fakekubeclient "knative.dev/pkg/client/injection/kube/client/fake"
 	_ "knative.dev/pkg/client/injection/kube/informers/core/v1/endpoints/fake"
+	fakeendpointsinformer "knative.dev/pkg/client/injection/kube/informers/core/v1/endpoints/fake"
 	_ "knative.dev/pkg/client/injection/kube/informers/core/v1/pod/filtered/fake"
+	fakepodinformer "knative.dev/pkg/client/injection/kube/informers/core/v1/pod/filtered/fake"
 	_ "knative.dev/pkg/client/injection/kube/informers/core/v1/service/fake"
+	fakeserviceinformer "knative.dev/pkg/client/injection/kube/informers/core/v1/service/fake"
 	_ "knative.dev/pkg/client/injection/kube/informers/discovery/v1/endpointslice/fake"
+	fakeendpointsliceinformer "knative.dev/pkg/client/injection/kube/informers/discovery/v1/endpointslice/fake"
 	factoryfiltered "knative.dev/pkg/client/injection/kube/informers/factory/filtered"
 	_ "knative.dev/pkg/client/injection/kube/informers/factory/filtered/fake"
 	"knative.dev/pkg/logging"
@@ -1012,5 +1020,119 @@ func TestServiceContractionOptIn(t *testing.T) {
 				t.Errorf("contracted() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestReconcileContractedTransition covers the legacy→contracted transition
+// observed on a real cluster: the contraction annotation flips on an existing
+// revision whose private Service (and its kube-owned Endpoints) already exist.
+// The contracted reconcile must delete the Service, ADOPT the Endpoints
+// (replacing the controller reference instead of erroring forever) and write
+// the EndpointSlice.
+func TestReconcileContractedTransition(t *testing.T) {
+	const ns = "contract-ns"
+	const uid = "rev-uid-1"
+
+	sksFix := SKS(ns, "cde", markHappy, WithDeployRef("bar"),
+		withContractionAnno, withRevisionUIDLabel(uid))
+	privSvc := svcpriv(ns, "cde")
+	legacyEps := endpointspriv(ns, "cde") // kube-owned: no controllerRef.
+
+	ctx, cancel, _ := SetupFakeContextWithCancel(t, func(ctx context.Context) context.Context {
+		return factoryfiltered.WithSelectors(ctx, serving.RevisionUID)
+	})
+	defer cancel()
+	ctx, kubeClnt := fakekubeclient.With(ctx, privSvc, legacyEps)
+
+	svcInformer := fakeserviceinformer.Get(ctx)
+	epsInformer := fakeendpointsinformer.Get(ctx)
+	podInformer := fakepodinformer.Get(ctx, serving.RevisionUID)
+	sliceInformer := fakeendpointsliceinformer.Get(ctx)
+
+	readyPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      "cde-pod",
+			Labels:    map[string]string{serving.RevisionUID: uid},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			PodIP: "10.10.1.5",
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodReady,
+				Status: corev1.ConditionTrue,
+			}},
+		},
+	}
+	svcInformer.Informer().GetStore().Add(privSvc)
+	epsInformer.Informer().GetStore().Add(legacyEps)
+	podInformer.Informer().GetStore().Add(readyPod)
+
+	r := &reconciler{
+		kubeclient:          kubeClnt,
+		serviceLister:       svcInformer.Lister(),
+		endpointsLister:     epsInformer.Lister(),
+		podLister:           podInformer.Lister(),
+		endpointSliceLister: sliceInformer.Lister(),
+	}
+	if err := r.reconcilePrivateEndpointsOnly(ctx, sksFix); err != nil {
+		t.Fatal("reconcilePrivateEndpointsOnly:", err)
+	}
+
+	// The legacy private Service is gone.
+	if _, err := kubeClnt.CoreV1().Services(ns).Get(context.Background(), privSvc.Name, metav1.GetOptions{}); !apierrs.IsNotFound(err) {
+		t.Errorf("private Service still exists: %v", err)
+	}
+
+	// The Endpoints are adopted: SKS controller reference + pod subsets.
+	eps, err := kubeClnt.CoreV1().Endpoints(ns).Get(context.Background(), legacyEps.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal("Endpoints get:", err)
+	}
+	if !metav1.IsControlledBy(eps, sksFix) {
+		t.Errorf("Endpoints not adopted, ownerRefs: %+v", eps.OwnerReferences)
+	}
+	var ips []string
+	for _, s := range eps.Subsets {
+		for _, a := range s.Addresses {
+			ips = append(ips, a.IP)
+		}
+	}
+	if diff := cmp.Diff([]string{"10.10.1.5"}, ips); diff != "" {
+		t.Errorf("Endpoints subset IPs (-want,+got): %s", diff)
+	}
+
+	// The EndpointSlice is created with the ready pod.
+	slices, err := kubeClnt.DiscoveryV1().EndpointSlices(ns).List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal("slice list:", err)
+	}
+	if len(slices.Items) != 1 {
+		t.Fatalf("expected exactly 1 EndpointSlice, got %d", len(slices.Items))
+	}
+	slice := slices.Items[0]
+	if len(slice.Endpoints) != 1 || slice.Endpoints[0].TargetRef == nil ||
+		slice.Endpoints[0].TargetRef.Name != "cde-pod" {
+		t.Errorf("unexpected slice endpoints: %+v", slice.Endpoints)
+	}
+
+	if got, want := sksFix.Status.PrivateServiceName, knames.PrivateService(sksFix.Name); got != want {
+		t.Errorf("PrivateServiceName = %q, want %q", got, want)
+	}
+}
+
+func withContractionAnno(sks *nv1a1.ServerlessService) {
+	if sks.Annotations == nil {
+		sks.Annotations = map[string]string{}
+	}
+	sks.Annotations[networking.ServiceContractionAnnotationKey] = networking.ServiceContractionEnabled
+}
+
+func withRevisionUIDLabel(uid string) func(*nv1a1.ServerlessService) {
+	return func(sks *nv1a1.ServerlessService) {
+		if sks.Labels == nil {
+			sks.Labels = map[string]string{}
+		}
+		sks.Labels[serving.RevisionUID] = uid
 	}
 }

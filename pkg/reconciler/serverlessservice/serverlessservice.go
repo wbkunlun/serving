@@ -333,6 +333,16 @@ func contracted(sks *netv1alpha1.ServerlessService) bool {
 func (r *reconciler) reconcilePrivateEndpointsOnly(ctx context.Context, sks *netv1alpha1.ServerlessService) error {
 	logger := logging.FromContext(ctx)
 
+	// A contracted SKS must not have a private Service. Remove any leftover
+	// from the legacy path (the contraction annotation may flip on an existing
+	// revision whose private Service already exists).
+	sn := names.PrivateService(sks.Name)
+	if err := r.kubeclient.CoreV1().Services(sks.Namespace).Delete(ctx, sn, metav1.DeleteOptions{}); err == nil {
+		logger.Info("Deleted contracted private K8s Service: ", sn)
+	} else if !apierrs.IsNotFound(err) {
+		return fmt.Errorf("failed to delete private K8s Service: %w", err)
+	}
+
 	pods, err := r.podLister.Pods(sks.Namespace).List(labels.SelectorFromSet(labels.Set{
 		serving.RevisionUID: string(revisionUIDOf(sks)),
 	}))
@@ -361,7 +371,6 @@ func (r *reconciler) reconcilePrivateEndpointsOnly(ctx context.Context, sks *net
 		addressByPodIP[pod.Name] = pod.Status.PodIP
 	}
 
-	sn := names.PrivateService(sks.Name)
 	want := resources.MakePrivateEndpoints(sks, addressByPodIP)
 
 	existing, err := r.endpointsLister.Endpoints(sks.Namespace).Get(sn)
@@ -373,8 +382,19 @@ func (r *reconciler) reconcilePrivateEndpointsOnly(ctx context.Context, sks *net
 	} else if err != nil {
 		return fmt.Errorf("failed to get private K8s Endpoints: %w", err)
 	} else if !metav1.IsControlledBy(existing, sks) {
-		sks.Status.MarkEndpointsNotOwned("Endpoints", sn)
-		return fmt.Errorf("SKS: %s does not own Endpoints: %s", sks.Name, sn)
+		// Legacy→contracted transition: these Endpoints were created by the
+		// kube endpoint controller for the now-deleted private Service. Adopt
+		// them by replacing the controller reference (and syncing subsets in
+		// the same write), otherwise every reconcile errors forever on the
+		// ownership conflict.
+		adopted := existing.DeepCopy()
+		adopted.OwnerReferences = want.OwnerReferences
+		adopted.Subsets = want.Subsets
+		adopted.Labels = want.Labels
+		if _, err := r.kubeclient.CoreV1().Endpoints(sks.Namespace).Update(ctx, adopted, metav1.UpdateOptions{}); err != nil {
+			return fmt.Errorf("failed to adopt private K8s Endpoints: %w", err)
+		}
+		logger.Info("Adopted legacy private K8s Endpoints: ", sn)
 	} else if !equality.Semantic.DeepEqual(want.Subsets, existing.Subsets) ||
 		!equality.Semantic.DeepEqual(want.Labels, existing.Labels) {
 		updated := existing.DeepCopy()
@@ -453,6 +473,17 @@ func (r *reconciler) reconcilePrivateService(ctx context.Context, sks *netv1alph
 			return fmt.Errorf("failed to create private K8s Service: %w", err)
 		}
 		logger.Info("Created private K8s service: ", svc.Name)
+		// Contracted→legacy flip-back: the private Endpoints left over from the
+		// contracted path are controlled by the SKS, so the kube endpoint
+		// controller will not adopt them for the new Service. Remove them (only
+		// when they are really SKS-owned); it recreates Endpoints owned by the
+		// Service on its next sync.
+		if eps, err := r.endpointsLister.Endpoints(sks.Namespace).Get(sn); err == nil && metav1.IsControlledBy(eps, sks) {
+			if err := r.kubeclient.CoreV1().Endpoints(sks.Namespace).Delete(ctx, sn, metav1.DeleteOptions{}); err != nil && !apierrs.IsNotFound(err) {
+				return fmt.Errorf("failed to delete SKS-owned private K8s Endpoints: %w", err)
+			}
+			logger.Info("Deleted SKS-owned private K8s Endpoints for legacy flip-back: ", sn)
+		}
 	} else if err != nil {
 		return fmt.Errorf("failed to get private K8s Service: %w", err)
 	} else if !metav1.IsControlledBy(svc, sks) {
