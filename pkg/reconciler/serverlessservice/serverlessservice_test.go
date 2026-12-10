@@ -26,7 +26,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	// Inject the fakes for informers this reconciler depends on.
-	knames "knative.dev/serving/pkg/reconciler/serverlessservice/resources/names"
 	networkingclient "knative.dev/networking/pkg/client/injection/client/fake"
 	_ "knative.dev/networking/pkg/client/injection/informers/networking/v1alpha1/serverlessservice/fake"
 	kubeclient "knative.dev/pkg/client/injection/kube/client"
@@ -45,6 +44,7 @@ import (
 	"knative.dev/serving/pkg/apis/serving"
 	"knative.dev/serving/pkg/client/injection/ducks/autoscaling/v1alpha1/podscalable"
 	_ "knative.dev/serving/pkg/client/injection/ducks/autoscaling/v1alpha1/podscalable/fake"
+	knames "knative.dev/serving/pkg/reconciler/serverlessservice/resources/names"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -1134,5 +1134,92 @@ func withRevisionUIDLabel(uid string) func(*nv1a1.ServerlessService) {
 			sks.Labels = map[string]string{}
 		}
 		sks.Labels[serving.RevisionUID] = uid
+	}
+}
+
+// TestReconcileContractedSliceLifecycle pins the scaled-to-zero slice shape:
+// the API server rejects a slice with no endpoints, so a drained revision must
+// have its slice deleted, and a revision with a live pod must get one created.
+func TestReconcileContractedSliceLifecycle(t *testing.T) {
+	const ns = "contract-ns"
+	const uid = "rev-uid-slice"
+
+	sksFix := SKS(ns, "csl", markHappy, WithDeployRef("bar"),
+		withContractionAnno, withRevisionUIDLabel(uid))
+
+	ctx, cancel, _ := SetupFakeContextWithCancel(t, func(ctx context.Context) context.Context {
+		return factoryfiltered.WithSelectors(ctx, serving.RevisionUID)
+	})
+	defer cancel()
+	ctx, kubeClnt := fakekubeclient.With(ctx)
+
+	svcInformer := fakeserviceinformer.Get(ctx)
+	epsInformer := fakeendpointsinformer.Get(ctx)
+	podInformer := fakepodinformer.Get(ctx, serving.RevisionUID)
+	sliceInformer := fakeendpointsliceinformer.Get(ctx)
+	r := &reconciler{
+		kubeclient:          kubeClnt,
+		serviceLister:       svcInformer.Lister(),
+		endpointsLister:     epsInformer.Lister(),
+		podLister:           podInformer.Lister(),
+		endpointSliceLister: sliceInformer.Lister(),
+	}
+
+	// No pods: the full contracted path must not fail and must leave no slice.
+	if err := r.reconcilePrivateEndpointsOnly(ctx, sksFix); err != nil {
+		t.Fatal("reconcilePrivateEndpointsOnly (no pods):", err)
+	}
+	slices, err := kubeClnt.DiscoveryV1().EndpointSlices(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal("slice list:", err)
+	}
+	if len(slices.Items) != 0 {
+		t.Errorf("expected no EndpointSlice when scaled to zero, got %d", len(slices.Items))
+	}
+
+	// The real informer sees client writes via the watch; the fake lister does
+	// not, so seed it with whatever the first pass created.
+	if eps, err := kubeClnt.CoreV1().Endpoints(ns).Get(ctx, "csl-private", metav1.GetOptions{}); err == nil {
+		epsInformer.Informer().GetStore().Add(eps)
+	}
+
+	// A pod comes online: the slice is created with that pod.
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      "csl-pod",
+			Labels:    map[string]string{serving.RevisionUID: uid},
+		},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			PodIP:      "10.10.2.7",
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	podInformer.Informer().GetStore().Add(pod)
+	if err := r.reconcilePrivateEndpointsOnly(ctx, sksFix); err != nil {
+		t.Fatal("reconcilePrivateEndpointsOnly (pod online):", err)
+	}
+	slices, err = kubeClnt.DiscoveryV1().EndpointSlices(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal("slice list:", err)
+	}
+	if len(slices.Items) != 1 || len(slices.Items[0].Endpoints) != 1 ||
+		slices.Items[0].Endpoints[0].Addresses[0] != "10.10.2.7" {
+		t.Errorf("unexpected slices after pod online: %+v", slices.Items)
+	}
+
+	// Pod goes away again: the slice is deleted rather than left with no
+	// endpoints (which the API server would reject on create anyway).
+	podInformer.Informer().GetStore().Delete(pod)
+	if err := r.reconcilePrivateEndpointsOnly(ctx, sksFix); err != nil {
+		t.Fatal("reconcilePrivateEndpointsOnly (pod gone):", err)
+	}
+	slices, err = kubeClnt.DiscoveryV1().EndpointSlices(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal("slice list:", err)
+	}
+	if len(slices.Items) != 0 {
+		t.Errorf("expected slice deleted after drain, got %d", len(slices.Items))
 	}
 }

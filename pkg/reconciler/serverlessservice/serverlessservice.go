@@ -419,6 +419,18 @@ func (r *reconciler) reconcilePrivateEndpointsOnly(ctx context.Context, sks *net
 func (r *reconciler) reconcilePrivateEndpointSlice(ctx context.Context, sks *netv1alpha1.ServerlessService, sn string, addressByPodIP map[string]string) error {
 	want := resources.MakePrivateEndpointSlice(sks, addressByPodIP)
 
+	// The API server rejects a slice with neither endpoints nor optional
+	// notReadyEndpoints ("must contain at least one endpoint"). The
+	// scaled-to-zero shape is therefore an empty slice that gets deleted: the
+	// next reconcile with a live pod recreates it, so kube-proxy never sees a
+	// stale address.
+	if len(addressByPodIP) == 0 {
+		if err := r.kubeclient.DiscoveryV1().EndpointSlices(sks.Namespace).Delete(ctx, sn, metav1.DeleteOptions{}); err != nil && !apierrs.IsNotFound(err) {
+			return fmt.Errorf("failed to delete drained private K8s EndpointSlice: %w", err)
+		}
+		return nil
+	}
+
 	existing, err := r.endpointSliceLister.EndpointSlices(sks.Namespace).Get(sn)
 	if apierrs.IsNotFound(err) {
 		if _, err := r.kubeclient.DiscoveryV1().EndpointSlices(sks.Namespace).Create(ctx, want, metav1.CreateOptions{}); err != nil {
