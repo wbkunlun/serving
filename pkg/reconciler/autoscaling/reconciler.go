@@ -27,6 +27,7 @@ import (
 	autoscalingv1alpha1 "knative.dev/serving/pkg/apis/autoscaling/v1alpha1"
 	clientset "knative.dev/serving/pkg/client/clientset/versioned"
 	listers "knative.dev/serving/pkg/client/listers/autoscaling/v1alpha1"
+	"knative.dev/serving/pkg/networking"
 	"knative.dev/serving/pkg/reconciler/autoscaling/config"
 	"knative.dev/serving/pkg/reconciler/autoscaling/resources"
 	anames "knative.dev/serving/pkg/reconciler/autoscaling/resources/names"
@@ -66,10 +67,30 @@ func (c *Base) ReconcileSKS(ctx context.Context, pa *autoscalingv1alpha1.PodAuto
 		return nil, fmt.Errorf("PA: %s does not own SKS: %s", pa.Name, sksName)
 	} else {
 		tmpl := resources.MakeSKS(pa, mode, numActivators)
-		if !equality.Semantic.DeepEqual(tmpl.Spec, sks.Spec) {
+		// Diff and copy only the contraction opt-in: the rest of the PA→SKS
+		// annotation copy happens exclusively at Create time (the SKS does not
+		// follow PA annotation churn), and copying everything here would mutate
+		// every existing SKS on the first reconcile after an upgrade. The one
+		// exception is the contraction flag, whose PA→SKS propagation is what
+		// activates B2 on revisions that predate the annotation.
+		contraction := func(m map[string]string) string {
+			return m[networking.ServiceContractionAnnotationKey]
+		}
+		annoChanged := contraction(tmpl.Annotations) != contraction(sks.Annotations)
+		if !equality.Semantic.DeepEqual(tmpl.Spec, sks.Spec) || annoChanged {
 			want := sks.DeepCopy()
 			want.Spec = tmpl.Spec
-			logger.Infof("SKS %s changed; reconciling, want mode: %v", sksName, want.Spec.Mode)
+			if annoChanged {
+				if want.Annotations == nil {
+					want.Annotations = make(map[string]string, 1)
+				}
+				if v, ok := tmpl.Annotations[networking.ServiceContractionAnnotationKey]; ok {
+					want.Annotations[networking.ServiceContractionAnnotationKey] = v
+				} else {
+					delete(want.Annotations, networking.ServiceContractionAnnotationKey)
+				}
+			}
+			logger.Infof("SKS %s changed; reconciling, want mode: %v contractionChanged: %v", sksName, want.Spec.Mode, annoChanged)
 			if sks, err = c.NetworkingClient.NetworkingV1alpha1().ServerlessServices(sks.Namespace).Update(ctx, want, metav1.UpdateOptions{}); err != nil {
 				return nil, fmt.Errorf("error updating SKS %s: %w", sksName, err)
 			}

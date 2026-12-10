@@ -25,6 +25,7 @@ import (
 	"knative.dev/networking/pkg/apis/networking"
 	nv1a1 "knative.dev/networking/pkg/apis/networking/v1alpha1"
 	"knative.dev/pkg/ptr"
+	"knative.dev/serving/pkg/apis/autoscaling"
 	autoscalingv1alpha1 "knative.dev/serving/pkg/apis/autoscaling/v1alpha1"
 	"knative.dev/serving/pkg/apis/serving"
 )
@@ -92,5 +93,34 @@ func TestMakeSKS(t *testing.T) {
 	}
 	if got, want := MakeSKS(pa, mode, na), want; !cmp.Equal(got, want) {
 		t.Errorf("MakeSKS = %#v, want: %#v, diff: %s", got, want, cmp.Diff(got, want))
+	}
+}
+
+// TestMakeSKSKeepsContractionAnnotation pins the B2 gap found on SIT: the
+// contraction opt-in must reach the SKS, while the metric annotation must not
+// (upstream behaviour). The bug was that the FilterMap predicate listed both
+// keys, and FilterMap drops what its predicate accepts.
+func TestMakeSKSKeepsContractionAnnotation(t *testing.T) {
+	const contractionKey = "networking.internal.knative.dev/service-contraction"
+	pa := &autoscalingv1alpha1.PodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "here",
+			Name:      "with-you",
+			Annotations: map[string]string{
+				contractionKey:                  "enabled",
+				autoscaling.MetricAnnotationKey: "concurrency",
+				"keep":                          "me",
+			},
+		},
+	}
+	got := MakeSKS(pa, nv1a1.SKSOperationModeProxy, 1).Annotations
+	if got[contractionKey] != "enabled" {
+		t.Errorf("contraction annotation = %q, want enabled (got %v)", got[contractionKey], got)
+	}
+	if got["keep"] != "me" {
+		t.Errorf("unrelated annotation was dropped: %v", got)
+	}
+	if _, ok := got[autoscaling.MetricAnnotationKey]; ok {
+		t.Errorf("metric annotation must not reach the SKS: %v", got)
 	}
 }

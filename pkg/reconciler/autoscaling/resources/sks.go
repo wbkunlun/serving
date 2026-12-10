@@ -22,7 +22,6 @@ import (
 	"knative.dev/pkg/kmeta"
 	"knative.dev/serving/pkg/apis/autoscaling"
 	autoscalingv1alpha1 "knative.dev/serving/pkg/apis/autoscaling/v1alpha1"
-	"knative.dev/serving/pkg/networking"
 	"knative.dev/serving/pkg/reconciler/autoscaling/resources/names"
 )
 
@@ -32,11 +31,12 @@ func MakeSKS(pa *autoscalingv1alpha1.PodAutoscaler, mode nv1a1.ServerlessService
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      names.SKS(pa.Name),
 			Namespace: pa.Namespace,
-			Labels:    kmeta.CopyMap(pa.GetLabels()),
-			Annotations: kmeta.FilterMap(pa.GetAnnotations(), func(s string) bool {
-				return s == autoscaling.MetricAnnotationKey ||
-					s == networking.ServiceContractionAnnotationKey
-			}),
+			Labels: kmeta.CopyMap(pa.GetLabels()),
+			// Copy every PA annotation except the metric one (upstream behaviour:
+			// the metric must not drive the SKS). The contraction opt-in must
+			// survive the copy: it is how a revisited SKS turns B2 on, and the
+			// upstream predicate used to drop it along with the metric.
+			Annotations: copyAnnotationsExceptMetric(pa.GetAnnotations()),
 			OwnerReferences: []metav1.OwnerReference{*kmeta.NewControllerRef(pa)},
 		},
 		Spec: nv1a1.ServerlessServiceSpec{
@@ -46,4 +46,14 @@ func MakeSKS(pa *autoscalingv1alpha1.PodAutoscaler, mode nv1a1.ServerlessService
 			NumActivators: numActivators,
 		},
 	}
+}
+
+// copyAnnotationsExceptMetric returns a copy of anns with the metric
+// annotation removed. kmeta.FilterMap drops every key its predicate accepts,
+// so spelling it as "metric || contraction" silently strips the contraction
+// opt-in; keep the predicate to the metric only.
+func copyAnnotationsExceptMetric(anns map[string]string) map[string]string {
+	return kmeta.FilterMap(anns, func(k string) bool {
+		return k == autoscaling.MetricAnnotationKey
+	})
 }
